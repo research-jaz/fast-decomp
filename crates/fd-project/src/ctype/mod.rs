@@ -54,6 +54,7 @@ pub use lex::Loc;
 /// The C ABI that fixes the sizes of `long`, `wchar_t` and `long double`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Abi {
+    Win32,
     /// System V x86-64 (ELF): `long` 64 bits, `wchar_t` signed 32, `long double` x87 in 16 bytes.
     SysV,
     /// Windows x64 (PE): `long` 32 bits, `wchar_t` unsigned 16, `long double` is a `double`.
@@ -213,9 +214,10 @@ pub struct TypeStore {
 fn builtins(abi: Abi) -> Vec<(&'static str, Type)> {
     use Type::*;
     let int = |bits, signed| Int { bits, signed };
-    let long = if abi == Abi::Win64 { 32 } else { 64 };
-    let wchar = if abi == Abi::Win64 { int(16, false) } else { int(32, true) };
-    let long_double = if abi == Abi::Win64 { Float { bits: 64 } } else { Float { bits: 80 } };
+    let ptr = if abi == Abi::Win32 { 32 } else { 64 };
+    let long = if abi != Abi::SysV { 32 } else { 64 };
+    let wchar = if abi != Abi::SysV { int(16, false) } else { int(32, true) };
+    let long_double = if abi != Abi::SysV { Float { bits: 64 } } else { Float { bits: 80 } };
     vec![
         ("void", Void),
         ("_Bool", Bool),
@@ -246,11 +248,11 @@ fn builtins(abi: Abi) -> Vec<(&'static str, Type)> {
         ("uint64_t", int(64, false)),
         ("int128_t", int(128, true)),
         ("uint128_t", int(128, false)),
-        ("size_t", int(64, false)),
-        ("ssize_t", int(64, true)),
-        ("ptrdiff_t", int(64, true)),
-        ("intptr_t", int(64, true)),
-        ("uintptr_t", int(64, false)),
+        ("size_t", int(ptr, false)),
+        ("ssize_t", int(ptr, true)),
+        ("ptrdiff_t", int(ptr, true)),
+        ("intptr_t", int(ptr, true)),
+        ("uintptr_t", int(ptr, false)),
         ("wchar_t", wchar),
         ("char16_t", int(16, false)),
         ("char32_t", int(32, false)),
@@ -527,6 +529,7 @@ impl TypeStore {
                 let bytes = u64::from(*bits / 8);
                 Some((bytes, bytes as u32))
             }
+            Type::Pointer { .. } if self.abi == Abi::Win32 => Some((4, 4)),
             Type::Pointer { .. } => Some((8, 8)),
             Type::Array { of, count } => {
                 let (size, align) = self.size_align_depth(*of, depth + 1)?;

@@ -524,7 +524,8 @@ impl<'a> Walker<'a> {
             let first = self.insns.len() as u32;
             let bytes = self.view.bytes_from(b.start.0);
             let len = bytes.len().min(b.end.0.saturating_sub(b.start.0) as usize);
-            let mut decoder = Decoder::with_ip(64, &bytes[..len], b.start.0, DecoderOptions::NONE);
+            let mut decoder =
+                Decoder::with_ip(self.view.bitness(), &bytes[..len], b.start.0, DecoderOptions::NONE);
             while decoder.can_decode() {
                 decoder.decode_out(&mut ins);
                 if ins.is_invalid() {
@@ -921,7 +922,7 @@ pub fn this_thunk(view: &View<'_>, program: &Program, this: Register, va: u64) -
     }
     let bytes = view.bytes_from(va);
     let bytes = &bytes[..bytes.len().min(24)];
-    let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(view.bitness(), bytes, va, DecoderOptions::NONE);
     let mut adjust = 0i64;
     for _ in 0..4 {
         if !decoder.can_decode() {

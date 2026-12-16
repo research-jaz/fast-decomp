@@ -169,6 +169,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.ea = Inst::NONE;
     }
 
+    pub(crate) fn ptr_ty(&self) -> Ty {
+        if self.abi.return_address_bytes == 4 { Ty::I32 } else { Ty::I64 }
+    }
     // ---- constants and small helpers ----
 
     /// The constant `value` truncated to `ty` (at most 64 bits wide).
@@ -241,6 +244,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
     }
 
     pub(crate) fn read_loc(&mut self, loc: GprLoc) -> Inst {
+        if loc.bits == 32 && self.ptr_ty() == Ty::I32 {
+            return self.get(loc.root);
+        }
         if loc.lo == 0 && loc.bits < 64 {
             let (bits, value) = self.low[loc.root.index() & 15];
             if bits == loc.bits {
@@ -265,7 +271,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         debug_assert_eq!(self.b.ty(value).bits(), u32::from(loc.bits));
         let new = match loc.bits {
             64 => value,
-            32 => self.b.zext(Ty::I64, value),
+            32 => self.zx(self.ptr_ty(), value),
             _ => {
                 let root = self.get(loc.root);
                 self.b.insert(root, value, u32::from(loc.lo))
@@ -324,17 +330,17 @@ impl<'a, 'f> Lifter<'a, 'f> {
         Ok(match sum {
             Some(sum) if displacement == 0 => sum,
             Some(sum) => {
-                let displacement = self.c(Ty::I64, displacement);
+                let displacement = self.c(self.ptr_ty(), displacement);
                 self.b.add(sum, displacement)
             }
-            None => self.c(Ty::I64, displacement),
+            None => self.c(self.ptr_ty(), displacement),
         })
     }
 
     /// Applies 32-bit address-size truncation and the FS/GS base to an address sum.
     fn finish_address(&mut self, mut addr: Inst) -> Inst {
         let ins = self.ins;
-        if ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32() {
+        if self.ptr_ty() == Ty::I64 && (ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32()) {
             let low = self.b.trunc(Ty::I32, addr);
             addr = self.b.zext(Ty::I64, low);
         }
@@ -360,7 +366,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
     pub(crate) fn ea_without_segment(&mut self) -> R<Inst> {
         let ins = self.ins;
         let mut addr = self.address_sum()?;
-        if ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32() {
+        if self.ptr_ty() == Ty::I64 && (ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32()) {
             let low = self.b.trunc(Ty::I32, addr);
             addr = self.b.zext(Ty::I64, low);
         }
@@ -370,6 +376,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
     /// The effective address with `extra` (64 bits) added before address-size truncation.
     pub(crate) fn ea_plus(&mut self, extra: Inst) -> R<Inst> {
         let sum = self.address_sum()?;
+        let extra = self.zx(self.ptr_ty(), extra);
         let sum = self.b.add(sum, extra);
         Ok(self.finish_address(sum))
     }
@@ -382,7 +389,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         }
         let table = self.get(base.root);
         let al = self.read_gpr(Register::AL)?;
-        let index = self.b.zext(Ty::I64, al);
+        let index = self.b.zext(self.ptr_ty(), al);
         let sum = self.b.add(table, index);
         Ok(self.finish_address(sum))
     }

@@ -13,6 +13,7 @@ pub enum Format {
 /// Instruction set of the loaded image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arch {
+    X86,
     X86_64,
     Aarch64,
 }
@@ -20,6 +21,7 @@ pub enum Arch {
 /// Platform ABI family, which fixes the calling convention later stages assume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Abi {
+    Win32,
     /// Microsoft x64 (PE).
     Win64,
     /// System V AMD64 (ELF: Linux and the other SysV systems).
@@ -608,7 +610,7 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the file: {e}"),
             LoadError::Unsupported { found } => write!(
                 f,
-                "unsupported file: {found} (supported: PE32+ x86-64, ELF64 x86-64, Mach-O 64 arm64)"
+                "unsupported file: {found} (supported: PE32 x86, PE32+ x86-64, ELF64 x86-64, Mach-O 64 arm64)"
             ),
             LoadError::Malformed { what, at } => write!(f, "malformed file: {what} (at offset {at:#x})"),
         }

@@ -353,7 +353,8 @@ impl Machine<'_> {
             let scaled = self.shl(value, shift);
             sum = self.add(sum, scaled);
         }
-        if values.iter().flatten().any(|&(_, wide)| !wide) {
+        if instr.code_size() != iced_x86::CodeSize::Code32 && values.iter().flatten().any(|&(_, wide)| !wide)
+        {
             // 32-bit addressing: the sum wraps at 32 bits; no table is recognised.
             return Some((self.zext(32, sum), None));
         }
@@ -878,7 +879,7 @@ pub(crate) fn resolve<'a>(
     let mut target = None;
     for (i, block) in chain.iter().enumerate() {
         let Some((bytes, va)) = code(block.start, block.end) else { return unresolved };
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(image.bitness(), bytes, va, DecoderOptions::NONE);
         while decoder.can_decode() {
             decoder.decode_out(&mut instr);
             if instr.is_invalid() {

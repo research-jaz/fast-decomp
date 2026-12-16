@@ -74,6 +74,8 @@ fn main() {
         fd_image::Abi::Win64 => fd_libdata::Abi::Win64,
         fd_image::Abi::SysV => fd_libdata::Abi::SysV,
         fd_image::Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        // Only Windows noreturn names are used here.
+        fd_image::Abi::Win32 => fd_libdata::Abi::Win64,
     };
     let library = fd_libdata::Library::for_abi(abi);
     let noreturn_import = |name: &str, lib: Option<&str>| library.is_noreturn(name, lib);

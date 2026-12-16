@@ -61,6 +61,8 @@ struct ImportSpec {
 /// The call facts of every import of the image, built once per session.
 #[derive(Default)]
 pub struct ImportSpecs {
+    cleanup: FxHashMap<Va, u16>,
+    import_cleanup: Vec<u16>,
     specs: Vec<Option<ImportSpec>>,
     own: Vec<ImportSpec>,
     /// The functions library recognition named whose prototype `own` holds: (function, index
@@ -93,6 +95,42 @@ impl ImportSpecs {
     pub fn build(image: &Image, library: Option<&'static Library>, abi: &AbiDesc) -> ImportSpecs {
         let mut out = ImportSpecs::default();
         let (dflt_writes, dflt_clobbers) = fd_x86::call_sets(abi);
+        // Reuse only declarations whose argument widths are unambiguous on i386.
+        // Never import a 64-bit structure layout, vararg rule or wide return.
+        if image.bitness() == 32 {
+            let catalog = Library::for_abi(fd_libdata::Abi::Win64);
+            for import in image.imports() {
+                let spec = catalog.lookup(import.name, Some(import.library)).and_then(|proto| {
+                    let types = catalog.types(proto);
+                    let simple = |ty| {
+                        matches!(types.scalar(ty), Some(Scalar::Pointer | Scalar::Int { bits: 1..=32, .. }))
+                    };
+                    let system = matches!(
+                        catalog.family(proto),
+                        "kernel32"
+                            | "user32"
+                            | "advapi32"
+                            | "gdi32"
+                            | "shell32"
+                            | "ole32"
+                            | "ws2_32"
+                            | "ntdll"
+                    );
+                    if proto.variadic
+                        || !(system || catalog.family(proto) == "crt")
+                        || !(matches!(types.get(proto.ret), Type::Void) || simple(proto.ret))
+                        || !catalog.params(proto).iter().all(|p| simple(p.ty))
+                    {
+                        return None;
+                    }
+                    let spec = out.place(catalog, proto, abi, true, (dflt_writes, dflt_clobbers))?;
+                    Some((spec, if system { u16::try_from(spec.params.1 * 4).unwrap_or(0) } else { 0 }))
+                });
+                out.import_cleanup.push(spec.map_or(0, |s| s.1));
+                out.specs.push(spec.map(|s| s.0));
+            }
+            return out;
+        }
         for import in image.imports() {
             let name = import.name.strip_prefix("__imp_").unwrap_or(import.name);
             let helper = HELPERS.iter().find(|h| h.0 == name);
@@ -116,6 +154,57 @@ impl ImportSpecs {
             out.specs.push(spec);
         }
         out
+    }
+
+    /// Only use a callee-pop count if every decoded return agrees. Decode from the
+    /// start of each block so an immediate ending in C2 cannot look like a RET.
+    pub fn win32_cleanup(&mut self, image: &Image, program: &Program) {
+        use iced_x86::{Code, Decoder, DecoderOptions};
+        if image.bitness() != 32 {
+            return;
+        }
+        self.import_cleanup = image
+            .imports()
+            .enumerate()
+            .map(|(i, imp)| {
+                let Some((name, n)) = imp.name.rsplit_once('@') else { return self.import_cleanup[i] };
+                if name.starts_with('?') || name.starts_with('@') || name.contains('@') {
+                    return 0;
+                }
+                n.parse::<u16>().ok().filter(|n| n % 4 == 0).unwrap_or(0)
+            })
+            .collect();
+        for f in program.functions() {
+            let mut pop = None;
+            for (start, end) in f.return_ranges() {
+                let Some(bytes) = image.bytes_from(start.0).and_then(|b| b.get(..(end.0 - start.0) as usize))
+                else {
+                    pop = None;
+                    break;
+                };
+                let Some(ins) = Decoder::with_ip(32, bytes, start.0, DecoderOptions::NONE).into_iter().last()
+                else {
+                    pop = None;
+                    break;
+                };
+                let n = match ins.code() {
+                    Code::Retnd => 0,
+                    Code::Retnd_imm16 => ins.immediate16(),
+                    _ => {
+                        pop = None;
+                        break;
+                    }
+                };
+                if pop.is_some_and(|prev| prev != n) {
+                    pop = None;
+                    break;
+                }
+                pop = Some(n);
+            }
+            if let Some(n) = pop.filter(|n| *n != 0) {
+                self.cleanup.insert(f.entry(), n);
+            }
+        }
     }
 
     /// The call spec of a runtime helper of [`HELPERS`].
@@ -211,7 +300,9 @@ impl ImportSpecs {
                 rollback(self);
                 return None;
             };
-            let reg = if abi.args_share_positions {
+            let reg = if rab == 4 {
+                None
+            } else if abi.args_share_positions {
                 let pos = ints.max(vecs);
                 ints = pos + 1;
                 vecs = pos + 1;
@@ -230,11 +321,11 @@ impl ImportSpecs {
                 }
                 None => {
                     stack += 1;
-                    Loc::Stack(first_stack + 8 * (stack - 1))
+                    Loc::Stack(first_stack + abi.stack_slot_bytes() * (stack - 1))
                 }
             };
             self.params.push(ProtoParam { loc, bits, class, name: param.name });
-            let ctype = self.ctype(library, types, param.ty);
+            let ctype = self.ctype(library, types, param.ty, rab == 4);
             self.ctypes.push(ctype);
         }
         if proto.variadic {
@@ -268,7 +359,7 @@ impl ImportSpecs {
                 if abi.args_share_positions { 0x100 } else { 0x40 | 0x41_0000 },
             ),
         });
-        let ret_ctype = result.map(|_| self.ctype(library, types, proto.ret));
+        let ret_ctype = result.map(|_| self.ctype(library, types, proto.ret, rab == 4));
         let reads = &self.reads[reads_start..];
         let read_set = RegSet::from_regs(reads);
         let (writes, clobbers) = if identity {
@@ -297,10 +388,11 @@ impl ImportSpecs {
 
     /// A C type as the type stage reads it: its kind, signedness, and the library record a
     /// pointer reaches (copied into `records` on first use).
-    fn ctype(&mut self, library: &'static Library, types: &TypeTable, ty: TypeId) -> CType {
+    fn ctype(&mut self, library: &'static Library, types: &TypeTable, ty: TypeId, win32: bool) -> CType {
         match types.scalar(ty) {
             Some(Scalar::Int { signed, .. }) => CType { kind: Kind::Int, signed, record: None },
             Some(Scalar::Float { .. }) => CType { kind: Kind::Float, signed: false, record: None },
+            Some(Scalar::Pointer) if win32 => CType { kind: Kind::Ptr, signed: false, record: None },
             Some(Scalar::Pointer) => {
                 let to = match types.get(types.strip_typedefs(ty)) {
                     Type::Pointer { to, .. } => Some(to),
@@ -504,7 +596,7 @@ fn classify(types: &TypeTable, _library: &Library, ty: TypeId, _abi: &AbiDesc) -
     match types.scalar(ty)? {
         Scalar::Int { bits, .. } if bits <= 64 => Some((ValueClass::Int, bits as u16)),
         Scalar::Float { bits } if bits == 32 || bits == 64 => Some((ValueClass::Float, bits as u16)),
-        Scalar::Pointer => Some((ValueClass::Pointer, 64)),
+        Scalar::Pointer => Some((ValueClass::Pointer, if _abi.return_address_bytes == 4 { 32 } else { 64 })),
         _ => None,
     }
 }
@@ -580,7 +672,10 @@ impl ResolverBuffers {
         let schedule = callees.schedule;
         let component = schedule.component_of(id);
         let unit = schedule.unit_of(id);
-        let opaque = opaque_summary(&fd_x86::ISA, abi);
+        let opaque = opaque_summary(
+            if abi.return_address_bytes == 4 { &fd_x86::regs::ISA32 } else { &fd_x86::ISA },
+            abi,
+        );
         let assume = callees.rounds.map_or(Assume::Opaque, |r| r.assume(schedule, id, callees.pass));
         let published = |g: FuncId| callees.summaries[g.index()].get().filter(|s| s.known);
         let add_direct = |g: FuncId, this: &mut ResolverBuffers| {
@@ -735,6 +830,18 @@ impl<'a> Resolver<'a> {
 }
 
 impl CallResolver for Resolver<'_> {
+    fn stack_cleanup(&self, site: Va, target: Option<Va>) -> u16 {
+        if let Some(n) = target.and_then(|t| self.imports.cleanup.get(&t)) {
+            return *n;
+        }
+        let import = self.program.import_at(site).or_else(|| {
+            target
+                .and_then(|t| self.program.function_at(t))
+                .and_then(|id| self.program.function(id).thunk_import())
+        });
+        import.and_then(|id| self.imports.import_cleanup.get(id as usize)).copied().unwrap_or(0)
+    }
+
     fn resolve(&self, site: Va, target: Option<Va>, tail: bool) -> Option<CallSpec<'_>> {
         match self.target(site, target, tail) {
             Target::Import(spec) if spec.lift => Some(CallSpec {

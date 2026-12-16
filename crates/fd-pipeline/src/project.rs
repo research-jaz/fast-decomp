@@ -124,6 +124,7 @@ pub(crate) fn open(
 pub fn abi_of(image: &Image) -> fd_project::ctype::Abi {
     match image.abi() {
         fd_image::Abi::Win64 => fd_project::ctype::Abi::Win64,
+        fd_image::Abi::Win32 => fd_project::ctype::Abi::Win32,
         _ => fd_project::ctype::Abi::SysV,
     }
 }
@@ -413,7 +414,7 @@ fn instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -> b
     let Some((start, end)) = f.block_ranges().find(|(s, e)| s.0 <= va && va < e.0) else { return false };
     let Some(bytes) = image.bytes_from(start.0) else { return false };
     let len = ((end.0 - start.0) as usize).min(bytes.len());
-    let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(image.bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
     while decoder.can_decode() {
         let ip = decoder.ip();
         if ip == va {
@@ -451,7 +452,7 @@ pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64
     for (start, end) in f.block_ranges() {
         let Some(bytes) = image.bytes_from(start.0) else { continue };
         let len = ((end.0 - start.0) as usize).min(bytes.len());
-        let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(image.bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let i = decoder.decode();
             mix(i.code() as u64);
@@ -542,6 +543,20 @@ pub fn place(store: &TypeStore, abi: &AbiDesc, sig: &Signature) -> PlacedSig {
             };
             placed.params.push(PlacedParam { loc, name, ty: *ty, index, part });
         };
+        // An unannotated i386 C declaration uses cdecl.
+        if abi.return_address_bytes == 4 {
+            if index == 0 {
+                stack = if placed.hidden_result { 8 } else { 4 };
+            }
+            if let Some((size, _)) = store.size_align(*ty) {
+                push(ParamLoc::Stack(stack), None);
+                stack = stack
+                    .saturating_add(i64::try_from(size.div_ceil(4)).unwrap_or(i64::MAX).saturating_mul(4));
+            } else {
+                placed.unplaced.push(format!("parameter {} has unknown size", index + 1));
+            }
+            continue;
+        }
         if win {
             let reg = |float: bool| {
                 let regs = if float { abi.vec_args } else { abi.int_args };

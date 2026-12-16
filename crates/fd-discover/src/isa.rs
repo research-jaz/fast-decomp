@@ -98,6 +98,7 @@ pub(crate) enum StackOp {
     FromFrame(i32),
     /// Stack pointer := frame register, then pop the 8-byte frame register (`leave`).
     Leave,
+    Leave32,
     /// Push the 8-byte frame register, frame register := stack pointer, stack pointer moves
     /// down by `n` (`enter n, 0`).
     Enter(i32),

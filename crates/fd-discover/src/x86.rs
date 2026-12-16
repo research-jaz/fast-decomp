@@ -13,7 +13,8 @@ use crate::isa::{
 };
 use crate::program::Thunk;
 
-pub(crate) struct X86;
+pub(crate) struct X86Mode<const BITS: u32>;
+pub(crate) type X86 = X86Mode<64>;
 
 pub(crate) struct X86Cursor<'a> {
     decoder: Decoder<'a>,
@@ -122,7 +123,8 @@ impl X86Cursor<'_> {
         }
         if instr.mnemonic() == Mnemonic::Mov
             && instr.op0_kind() == OpKind::Register
-            && instr.op0_register().is_gpr64()
+            && (instr.op0_register().is_gpr64()
+                || (instr.code_size() == iced_x86::CodeSize::Code32 && instr.op0_register().is_gpr32()))
             && instr.op1_kind() == OpKind::Memory
             && let Some(slot) = constant_address(instr)
         {
@@ -130,8 +132,10 @@ impl X86Cursor<'_> {
             return;
         }
         let Some((register, _)) = self.loaded else { return };
-        let writes =
-            |i: u32| instr.op_kind(i) == OpKind::Register && instr.op_register(i).full_register() == register;
+        let writes = |i: u32| {
+            instr.op_kind(i) == OpKind::Register
+                && instr.op_register(i).full_register() == register.full_register()
+        };
         let reads_only =
             matches!(instr.mnemonic(), Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Bt);
         let exchange = matches!(instr.mnemonic(), Mnemonic::Xchg | Mnemonic::Xadd) && writes(1);
@@ -352,6 +356,8 @@ fn implicit_stack_codes() -> &'static [u64] {
                     | M::Popf
                     | M::Popfd
                     | M::Popfq
+                    | M::Pushad
+                    | M::Popad
                     | M::Leave
                     | M::Enter
                     | M::Xchg
@@ -387,6 +393,9 @@ fn stack_op(instr: &Instruction) -> Option<StackOp> {
             Some(Register::RBP) => StackOp::PopFrame(-instr.stack_pointer_increment()),
             _ => StackOp::Grow(-instr.stack_pointer_increment()),
         }),
+        M::Pushad => Some(StackOp::Grow(32)),
+        M::Popad => Some(StackOp::PopFrame(-32)),
+        M::Leave if instr.code() == Code::Leaved => Some(StackOp::Leave32),
         M::Leave if instr.code() == Code::Leaveq => Some(StackOp::Leave),
         M::Enter if instr.code() == Code::Enterq_imm16_imm8 && instr.immediate8_2nd() == 0 => {
             Some(StackOp::Enter(i32::from(instr.immediate16())))
@@ -421,6 +430,22 @@ fn rsp_write(
     dest: Option<Register>,
     src: Option<Register>,
 ) -> StackOp {
+    if instr.code_size() == iced_x86::CodeSize::Code32 && dest == Some(Register::ESP) {
+        return match mnemonic {
+            Mnemonic::Mov if src == Some(Register::EBP) => StackOp::FromFrame(0),
+            Mnemonic::Add | Mnemonic::Sub
+                if matches!(instr.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32) =>
+            {
+                let n = instr.immediate(1) as i32;
+                if mnemonic == Mnemonic::Sub {
+                    StackOp::Grow(n)
+                } else {
+                    n.checked_neg().map_or(StackOp::Lost, StackOp::Grow)
+                }
+            }
+            _ => StackOp::Lost,
+        };
+    }
     if dest != Some(Register::RSP) {
         // A 32-bit write zero-extends; a narrower one merges: neither is a frame operation.
         return StackOp::Lost;
@@ -458,6 +483,13 @@ fn rbp_write(
     dest: Option<Register>,
     src: Option<Register>,
 ) -> StackOp {
+    if instr.code_size() == iced_x86::CodeSize::Code32
+        && dest == Some(Register::EBP)
+        && mnemonic == Mnemonic::Mov
+        && src == Some(Register::ESP)
+    {
+        return StackOp::SetFrame(0);
+    }
     if dest != Some(Register::RBP) {
         return StackOp::ClobberFrame;
     }
@@ -534,12 +566,12 @@ fn writes(access: OpAccess) -> bool {
     matches!(access, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
 }
 
-impl Isa for X86 {
+impl<const BITS: u32> Isa for X86Mode<BITS> {
     type Cursor<'a> = X86Cursor<'a>;
 
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> X86Cursor<'a> {
         X86Cursor {
-            decoder: Decoder::with_ip(64, bytes, va, DecoderOptions::NONE),
+            decoder: Decoder::with_ip(BITS, bytes, va, DecoderOptions::NONE),
             va,
             instr: Instruction::default(),
             scratch: false,
@@ -557,7 +589,7 @@ impl Isa for X86 {
             [0x90, ..] => 1,
             _ => {
                 let window = bytes.get(..15).unwrap_or(bytes);
-                let instr = Decoder::new(64, window, DecoderOptions::NONE).decode();
+                let instr = Decoder::new(BITS, window, DecoderOptions::NONE).decode();
                 let filler = match instr.mnemonic() {
                     Mnemonic::Nop | Mnemonic::Ud2 => true,
                     // `lea reg, [reg+0]`, the assembler's older multi-byte padding.
@@ -565,7 +597,8 @@ impl Isa for X86 {
                         instr.memory_base() == instr.op0_register()
                             && instr.memory_index() == Register::None
                             && instr.memory_displacement64() == 0
-                            && instr.op0_register().is_gpr64()
+                            && (instr.op0_register().is_gpr64()
+                                || (BITS == 32 && instr.op0_register().is_gpr32()))
                     }
                     _ => false,
                 };
@@ -584,13 +617,17 @@ impl Isa for X86 {
 
     fn scan_slot_jumps(bytes: &[u8], va: u64, from: usize, to: usize, found: &mut dyn FnMut(usize, u64)) {
         // `FF 25 disp32`: jmp qword ptr [rip+disp32], optionally after `endbr64`.
-        const ENDBR64: [u8; 4] = [0xF3, 0x0F, 0x1E, 0xFA];
+        let endbr = [0xF3, 0x0F, 0x1E, if BITS == 32 { 0xFB } else { 0xFA }];
         for at in from..to.min(bytes.len().saturating_sub(5)) {
             if bytes[at] == 0xFF && bytes[at + 1] == 0x25 {
                 let disp = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]);
-                let slot = va.wrapping_add(at as u64 + 6).wrapping_add_signed(i64::from(disp));
+                let slot = if BITS == 32 {
+                    u64::from(disp as u32)
+                } else {
+                    va.wrapping_add(at as u64 + 6).wrapping_add_signed(i64::from(disp))
+                };
                 found(at, slot);
-                if at >= 4 && bytes[at - 4..at] == ENDBR64 {
+                if at >= 4 && bytes[at - 4..at] == endbr {
                     found(at - 4, slot);
                 }
             }
@@ -608,7 +645,7 @@ impl Isa for X86 {
     }
 
     fn thunk_shape(bytes: &[u8], va: u64) -> Option<Thunk> {
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(BITS, bytes, va, DecoderOptions::NONE);
         let mut code = [Instruction::default(); 3];
         let mut len = 0;
         while decoder.can_decode() {
@@ -617,7 +654,11 @@ impl Isa for X86 {
             len += 1;
         }
         let direct = |j: &Instruction| {
-            matches!(j.code(), Code::Jmp_rel32_64 | Code::Jmp_rel8_64).then(|| Va(j.near_branch_target()))
+            matches!(
+                j.code(),
+                Code::Jmp_rel32_64 | Code::Jmp_rel8_64 | Code::Jmp_rel32_32 | Code::Jmp_rel8_32
+            )
+            .then(|| Va(j.near_branch_target()))
         };
         match &code[..len] {
             [j] if j.code() == Code::Jmp_rm64
@@ -681,7 +722,7 @@ impl Isa for X86 {
     }
 
     fn block_effect(bytes: &[u8], va: u64, reg: u8, win64: bool) -> RegEffect {
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(BITS, bytes, va, DecoderOptions::NONE);
         let mut factory = InstructionInfoFactory::new();
         let mut instr = Instruction::default();
         let mut effect = RegEffect::Keep;

@@ -1,4 +1,4 @@
-//! PE32+ x86-64 loader.
+//! PE32 i386 and PE32+ x86-64 loader.
 //!
 //! Only the headers and the section table are required. Every data directory is optional and
 //! parsed on its own: a broken one (packers routinely leave stale or deliberately wrong
@@ -59,6 +59,7 @@ struct Dir {
 }
 
 struct Pe {
+    width: u64,
     base: u64,
     dirs: [Dir; DIR_COUNT],
     /// Import thunks that may still be read. Thunk tables of a well-formed file are disjoint,
@@ -70,6 +71,9 @@ struct Pe {
 }
 
 impl Pe {
+    fn word(&self, b: &Builder<'_>, va: u64) -> Option<u64> {
+        if self.width == 4 { b.va_u32(va).map(u64::from) } else { b.va_u64(va) }
+    }
     fn va(&self, rva: u32) -> u64 {
         self.base.wrapping_add(rva as u64)
     }
@@ -102,24 +106,31 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     let (machine, section_count, opt_size) = (le16(coff, 0), le16(coff, 2), le16(coff, 16));
     let opt_off = coff_off + 20;
     let magic = read::u16(data, opt_off).ok_or(malformed("optional header missing", opt_off))?;
-    match magic {
-        PE32_PLUS_MAGIC => {}
-        PE32_MAGIC => return Err(unsupported(format!("PE32 (32-bit) image for {}", machine_name(machine)))),
+    let (fixed, width, arch, abi) = match (magic, machine) {
+        (PE32_MAGIC, 0x14c) => (96, 4, Arch::X86, Abi::Win32),
+        (PE32_PLUS_MAGIC, IMAGE_FILE_MACHINE_AMD64) => (112, 8, Arch::X86_64, Abi::Win64),
+        (PE32_MAGIC, _) => {
+            return Err(unsupported(format!("PE32 (32-bit) image for {}", machine_name(machine))));
+        }
+        (PE32_PLUS_MAGIC, _) => {
+            return Err(unsupported(format!("PE32+ image for {}", machine_name(machine))));
+        }
         _ => return Err(malformed("unknown optional header magic", opt_off)),
+    };
+    if u64::from(opt_size) < fixed {
+        return Err(malformed("optional header truncated", opt_off));
     }
-    if machine != IMAGE_FILE_MACHINE_AMD64 {
-        return Err(unsupported(format!("PE32+ image for {}", machine_name(machine))));
-    }
-    // The fixed part of the PE32+ optional header ends where the data directories begin.
-    let opt = read::slice(data, opt_off, 112).ok_or(malformed("optional header truncated", opt_off))?;
-    let (entry_rva, base) = (le32(opt, 16), le64(opt, 24));
-    let (section_align, headers_size, dir_count) = (le32(opt, 32), le32(opt, 60), le32(opt, 108));
-
-    let mut b = Builder::new(data, Format::Pe, Arch::X86_64, Abi::Win64);
+    let opt = read::slice(data, opt_off, fixed).ok_or(malformed("optional header truncated", opt_off))?;
+    let entry_rva = le32(opt, 16);
+    let base = if width == 4 { u64::from(le32(opt, 28)) } else { le64(opt, 24) };
+    let (section_align, headers_size) = (le32(opt, 32), le32(opt, 60));
+    let dir_count =
+        u64::from(le32(opt, opt.len() - 4)).min((u64::from(opt_size) - fixed) / 8).min(DIR_COUNT as u64);
+    let mut b = Builder::new(data, Format::Pe, arch, abi);
     b.t.image_base = base;
-    let thunk_budget = Cell::new(data.len() as u64 / 8 + 16);
-    let mut pe = Pe { base, dirs: [Dir::default(); DIR_COUNT], thunk_budget, sections: Vec::new() };
-    let (dir_entries, _) = read::records(data, opt_off + 112, (dir_count as u64).min(DIR_COUNT as u64), 8);
+    let thunk_budget = Cell::new(data.len() as u64 / width + 16);
+    let mut pe = Pe { width, base, dirs: [Dir::default(); DIR_COUNT], thunk_budget, sections: Vec::new() };
+    let (dir_entries, _) = read::records(data, opt_off + fixed, dir_count, 8);
     for (dir, entry) in pe.dirs.iter_mut().zip(dir_entries) {
         *dir = Dir { rva: le32(entry, 0), size: le32(entry, 4) };
     }
@@ -154,6 +165,9 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
         (Table::DataInCode, directories_in_code),
     ];
     for (table, parse) in tables {
+        if width == 4 && table == Table::Unwind {
+            continue;
+        }
         if let Err((what, at)) = parse(&mut b, &pe) {
             b.warn(table, what, at);
         }
@@ -314,13 +328,16 @@ fn load_relocations(b: &mut Builder<'_>, pe: &Pe) -> Parsed {
             .get(8..block_size)
             .ok_or(("base relocation block leaves its directory", start + pos as u64))?;
         for entry in entries.as_chunks::<2>().0.iter().map(|&e| u16::from_le_bytes(e)) {
-            if entry >> 12 != REL_BASED_DIR64 {
+            if entry >> 12 != (if pe.width == 4 { 3 } else { REL_BASED_DIR64 }) {
                 continue; // ABSOLUTE padding; other types do not occur in x86-64 images
             }
             let slot = pe.va(page_rva).wrapping_add((entry & 0xfff) as u64);
             // The linker stored the target for the preferred base in the slot itself.
-            match b.va_slice(slot, 8) {
-                Some(bytes) => b.t.pointer_slots.push(PointerSlot { slot, target: le64(bytes, 0) }),
+            match b.va_slice(slot, pe.width) {
+                Some(bytes) => b.t.pointer_slots.push(PointerSlot {
+                    slot,
+                    target: if pe.width == 4 { u64::from(le32(bytes, 0)) } else { le64(bytes, 0) },
+                }),
                 None => unreadable += 1,
             }
         }
@@ -343,16 +360,16 @@ fn load_thunks(b: &mut Builder<'_>, pe: &Pe, library: Name, lookup: u64, iat: u6
             Some(left) => pe.thunk_budget.set(left),
             None => return Err(("more import thunks than the file can hold", lookup)),
         }
-        let thunk_va = lookup.wrapping_add(index * 8);
-        let thunk = b.va_u64(thunk_va).ok_or(("import lookup table leaves the image", thunk_va))?;
+        let thunk_va = lookup.wrapping_add(index * pe.width);
+        let thunk = pe.word(b, thunk_va).ok_or(("import lookup table leaves the image", thunk_va))?;
         if thunk == 0 {
             break;
         }
-        let slot = iat.wrapping_add(index * 8);
+        let slot = iat.wrapping_add(index * pe.width);
         index += 1;
         let mut row = ImportRow::new(library, Name::EMPTY, slot);
         row.flags = flags;
-        if thunk >> 63 != 0 {
+        if thunk >> (pe.width * 8 - 1) != 0 {
             row.ordinal = (thunk & 0xffff) as u32;
         } else {
             // The low 31 bits are the RVA of a hint (u16) followed by the name.
@@ -374,7 +391,7 @@ fn load_thunks(b: &mut Builder<'_>, pe: &Pe, library: Name, lookup: u64, iat: u6
         }
         b.t.imports.push(row);
     }
-    let bytes = (index + 1) * 8;
+    let bytes = (index + 1) * pe.width;
     b.data_in_code(lookup, bytes, DataKind::PeDirectory);
     b.data_in_code(iat, bytes, DataKind::PeDirectory);
     Ok(())
@@ -663,17 +680,20 @@ fn load_config(b: &mut Builder<'_>, pe: &Pe) -> Parsed {
     let va = pe.va(dir.rva);
     // The structure grew with every Windows release; its first field is the size present.
     let size = b.va_u32(va).ok_or(("load configuration is not file-backed", va))? as u64;
-    let field =
-        |b: &Builder<'_>, off: u64| if off + 8 <= size { b.va_u64(va.wrapping_add(off)) } else { None };
-    b.t.security_cookie = field(b, 0x58).filter(|&cookie| cookie != 0);
+    let field = |b: &Builder<'_>, off: u64| {
+        if off + pe.width <= size { pe.word(b, va.wrapping_add(off)) } else { None }
+    };
+    let [cookie, check, dispatch, entries, count_off, flags] =
+        if pe.width == 4 { [60, 72, 76, 80, 84, 88] } else { [88, 112, 120, 128, 136, 144] };
+    b.t.security_cookie = field(b, cookie).filter(|&cookie| cookie != 0);
     // GuardCFCheckFunctionPointer, GuardCFDispatchFunctionPointer.
-    b.t.guard_slots = [field(b, 0x70), field(b, 0x78)].map(|slot| slot.filter(|&s| s != 0));
+    b.t.guard_slots = [field(b, check), field(b, dispatch)].map(|slot| slot.filter(|&s| s != 0));
 
-    let (Some(table), Some(count)) = (field(b, 0x80), field(b, 0x88)) else { return Ok(()) };
+    let (Some(table), Some(count)) = (field(b, entries), field(b, count_off)) else { return Ok(()) };
     if table == 0 || count == 0 {
         return Ok(());
     }
-    let guard_flags = if 0x94 <= size { b.va_u32(va.wrapping_add(0x90)).unwrap_or(0) } else { 0 };
+    let guard_flags = if flags + 4 <= size { b.va_u32(va.wrapping_add(flags)).unwrap_or(0) } else { 0 };
     // Each entry is an RVA followed by 0..15 bytes of metadata, as the flags say.
     let stride = 4 + (guard_flags >> 28) as u64;
     let avail = b.t.map.tail(b.data, table).ok_or(("guard function table is not file-backed", table))?;
@@ -694,9 +714,14 @@ fn load_config(b: &mut Builder<'_>, pe: &Pe) -> Parsed {
 fn load_tls(b: &mut Builder<'_>, pe: &Pe) -> Parsed {
     let Some(dir) = pe.dir(DIR_TLS) else { return Ok(()) };
     let va = pe.va(dir.rva);
-    let d = b.va_slice(va, 40).ok_or(("TLS directory is not file-backed", va))?;
-    let (start, end, index, callbacks) = (le64(d, 0), le64(d, 8), le64(d, 16), le64(d, 24));
-    let (zero_fill, characteristics) = (le32(d, 32) as u64, le32(d, 36));
+    let d = b.va_slice(va, 4 * pe.width + 8).ok_or(("TLS directory is not file-backed", va))?;
+    let [start, end, index, callbacks] = if pe.width == 4 {
+        [0, 4, 8, 12].map(|i| u64::from(le32(d, i)))
+    } else {
+        [0, 8, 16, 24].map(|i| le64(d, i))
+    };
+    let tail = 4 * pe.width as usize;
+    let (zero_fill, characteristics) = (le32(d, tail) as u64, le32(d, tail + 4));
     let template_size = end.checked_sub(start).ok_or(("TLS template ends before it starts", va))?;
     // Alignment is the section-alignment nibble: 2^(n - 1) bytes.
     let align = match (characteristics >> 20) & 0xf {
@@ -714,10 +739,11 @@ fn load_tls(b: &mut Builder<'_>, pe: &Pe) -> Parsed {
         return Ok(());
     }
     // A null-terminated array of function addresses.
-    let max = b.data.len() as u64 / 8 + 1;
+    let max = b.data.len() as u64 / pe.width + 1;
     for i in 0..max {
-        let slot = callbacks.wrapping_add(i * 8);
-        let target = b.va_pointer(slot).ok_or(("TLS callback array leaves the image", slot))?;
+        let slot = callbacks.wrapping_add(i * pe.width);
+        let target = (if pe.width == 4 { pe.word(b, slot) } else { b.va_pointer(slot) })
+            .ok_or(("TLS callback array leaves the image", slot))?;
         if target == 0 {
             return Ok(());
         }

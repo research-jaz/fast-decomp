@@ -222,6 +222,70 @@ pub fn open(path: impl AsRef<Path>, options: &Options) -> Result<Session, Error>
     Session::open_image(image, options, clock.elapsed(), path.parent())
 }
 
+/// Load and discover without preparing any later analyses.
+pub fn discover_only(
+    path: impl AsRef<Path>,
+    options: &Options,
+) -> Result<(Image, Program, Vec<String>), Error> {
+    let path = path.as_ref();
+    let image = load_image(path)?;
+    let debug = load_debug(&image, path.parent(), options)?;
+    let pool = worker_pool(options.jobs)?;
+    let (_, library) = platform(&image);
+    let program = discover_program(&image, &debug, &pool, library)?;
+    Ok((image, program, debug.messages))
+}
+fn load_debug(
+    image: &Image,
+    dir: Option<&Path>,
+    options: &Options,
+) -> Result<crate::debuginfo::Loaded, Error> {
+    if options.no_debug {
+        Ok(Default::default())
+    } else {
+        crate::debuginfo::load(image, dir, options.pdb.as_deref()).map_err(Error::Debug)
+    }
+}
+fn worker_pool(jobs: usize) -> Result<rayon::ThreadPool, Error> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .thread_name(|i| format!("fd-worker-{i}"))
+        .build()
+        .map_err(|e| Error::ThreadPool(e.to_string()))
+}
+fn platform(image: &Image) -> (&'static AbiDesc, Option<&'static Library>) {
+    match image.abi() {
+        Abi::Win64 => (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
+        Abi::SysV => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
+        // Discovery refuses the architecture below; no x86 ABI applies.
+        Abi::Darwin => (&fd_x86::SYSV, None),
+        Abi::Win32 => (&fd_x86::WIN32, None),
+    }
+}
+fn discover_program(
+    image: &Image,
+    debug: &crate::debuginfo::Loaded,
+    pool: &rayon::ThreadPool,
+    library: Option<&Library>,
+) -> Result<Program, Error> {
+    let noreturn = |name: &str, lib: Option<&str>| match library {
+        Some(library) => library.is_noreturn(name, lib),
+        None => fd_discover::default_noreturn_import(name, lib),
+    };
+    // The debug information's functions start functions (a PDB names the ones discovery
+    // cannot find from the code: leaves reached only by a tail jump, starts behind a
+    // hot-patch `nop`).
+    let debug_entries: Vec<u64> =
+        debug.info.as_ref().map_or_else(Vec::new, |info| info.functions.iter().map(|f| f.va).collect());
+    let discover_options = fd_discover::Options {
+        noreturn_import: &noreturn,
+        debug_entries: &debug_entries,
+        ..fd_discover::Options::default()
+    };
+
+    pool.install(|| fd_discover::discover(image, &discover_options)).map_err(Error::Discover)
+}
+
 impl Session {
     /// Discovers the functions of an image loaded by the caller (a PDB is only read when
     /// `Options::pdb` names it).
@@ -238,49 +302,21 @@ impl Session {
         dir: Option<&Path>,
     ) -> Result<Session, Error> {
         let clock = Instant::now();
-        let debug = if options.no_debug {
-            crate::debuginfo::Loaded::default()
-        } else {
-            crate::debuginfo::load(&image, dir, options.pdb.as_deref()).map_err(Error::Debug)?
-        };
+        let debug = load_debug(&image, dir, options)?;
         let debug_time = clock.elapsed();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(options.jobs)
-            .thread_name(|i| format!("fd-worker-{i}"))
-            .build()
-            .map_err(|e| Error::ThreadPool(e.to_string()))?;
+        let pool = worker_pool(options.jobs)?;
         let toolchain = match options.compiler {
             Some(compiler) => fd_image::Toolchain { compiler, evidence: "stated on the command line" },
             None => image.toolchain(),
         };
-        let (abi, library): (&'static AbiDesc, _) = match image.abi() {
-            Abi::Win64 => (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
-            Abi::SysV => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
-            // Discovery refuses the architecture below; no x86 ABI applies.
-            Abi::Darwin => (&fd_x86::SYSV, None),
-        };
+        let (abi, library) = platform(&image);
         let clock = Instant::now();
         let cpu_before = if fd_core::prof::enabled() { crate::sys::process_cpu_nanos() } else { None };
-        let noreturn = |name: &str, lib: Option<&str>| match library {
-            Some(library) => library.is_noreturn(name, lib),
-            None => fd_discover::default_noreturn_import(name, lib),
-        };
-        // The debug information's functions start functions (a PDB names the ones discovery
-        // cannot find from the code: leaves reached only by a tail jump, starts behind a
-        // hot-patch `nop`).
-        let debug_entries: Vec<u64> =
-            debug.info.as_ref().map_or_else(Vec::new, |info| info.functions.iter().map(|f| f.va).collect());
-        let discover_options = fd_discover::Options {
-            noreturn_import: &noreturn,
-            debug_entries: &debug_entries,
-            ..fd_discover::Options::default()
-        };
-        let program =
-            pool.install(|| fd_discover::discover(&image, &discover_options)).map_err(Error::Discover)?;
+        let program = discover_program(&image, &debug, &pool, library)?;
         let analysis = AnalysisFacts::new(&image, &program);
         let image_imports = image.imports().len();
         let mut debug_messages = debug.messages;
-        let libsig = if debug.info.is_some() {
+        let libsig = if image.bitness() == 32 || debug.info.is_some() {
             None
         } else {
             crate::libsig::recognize(
@@ -294,6 +330,7 @@ impl Session {
             )
         };
         let mut imports = ImportSpecs::build(&image, library, abi);
+        imports.win32_cleanup(&image, &program);
         imports.recognise_helpers(&program, analysis.cookie_checks(), abi);
         let own_protos = imports.own_prototypes(&program, &image, library, abi, libsig.as_ref());
         let through_rax: Vec<Va> = program

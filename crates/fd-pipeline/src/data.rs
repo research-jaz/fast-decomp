@@ -81,7 +81,8 @@ pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
     if bytes.is_empty() {
         return false;
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
+    let mut decoder =
+        Decoder::with_ip(view.bitness(), &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         return false;
@@ -110,7 +111,8 @@ pub(crate) fn derived_bases(view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
     if bytes.is_empty() {
         return [0; 2];
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
+    let mut decoder =
+        Decoder::with_ip(view.bitness(), &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         return [0; 2];

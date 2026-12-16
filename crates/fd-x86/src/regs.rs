@@ -57,6 +57,26 @@ pub const NUM_REGS: usize = 70;
 /// The x86-64 instruction set as the IR sees it.
 pub static ISA: IsaDesc = IsaDesc { name: "x86-64", ptr_bits: 64, regs: REGS, intrinsics: INTRINSICS };
 
+/// i386 has the same register identifiers but 32-bit pointer and GPR roots.
+pub static ISA32: IsaDesc = IsaDesc { name: "x86", ptr_bits: 32, regs: &REGS32, intrinsics: INTRINSICS };
+static REGS32: [RegDesc; NUM_REGS] = {
+    let mut regs = [REGS[0]; NUM_REGS];
+    let mut i = 0;
+    while i < NUM_REGS {
+        regs[i] = REGS[i];
+        i += 1;
+    }
+    let names = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    i = 0;
+    while i < 8 {
+        regs[i] = RegDesc::new(names[i], 32, RegClass::Gpr);
+        i += 1;
+    }
+    regs[56].bits = 32;
+    regs[57].bits = 32;
+    regs
+};
+
 /// The root of general-purpose register number `n` (hardware encoding, 0..16).
 #[inline]
 pub const fn gpr(n: u32) -> RegId {

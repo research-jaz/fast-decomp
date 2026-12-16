@@ -31,6 +31,10 @@ use fd_opt::equiv::{Rng, edge_biased_state};
 use crate::stack::{Base, CanarySource, EscapeRule, FrameInfo, SlotKind};
 
 /// Where the entry stack pointer of run `seed` lies, and how far around it the stack window reaches.
+fn stack_origin(isa: &IsaDesc, seed: u64) -> u64 {
+    let base = if isa.ptr_bits == 32 { 0x7ffd_0008 } else { STACK_BASE };
+    base + (seed % 4096) * 16
+}
 const STACK_BASE: u64 = 0x7ffd_0000_0008;
 /// The value of a thread-local canary base register.
 const TLS_BASE: u64 = 0x7f3c_0000_0000;
@@ -291,7 +295,7 @@ impl FrameChecker {
     ) -> Result<Option<(u64, bool)>, String> {
         let isa = before.isa();
         let mut regs = edge_biased_state(isa, seed);
-        let entry_sp = STACK_BASE + (seed % 4096) * 16;
+        let entry_sp = stack_origin(isa, seed);
         let tls: Vec<RegId> = options
             .canary
             .iter()
@@ -303,12 +307,12 @@ impl FrameChecker {
         let near = |value: u64, base: u64| value.wrapping_sub(base.wrapping_sub(WINDOW)) < 2 * WINDOW;
         for (index, desc) in isa.regs.iter().enumerate() {
             let reg = RegId(index as u16);
-            if reg == options.sp || tls.contains(&reg) || desc.bits != 64 {
+            if reg == options.sp || tls.contains(&reg) || desc.bits != isa.ptr_bits {
                 continue;
             }
             let value = regs.get(reg).low_u64();
             if near(value, entry_sp) || near(value, TLS_BASE) {
-                regs.set_u64(reg, value ^ (1 << 44));
+                regs.set_u64(reg, value ^ (1 << if isa.ptr_bits == 32 { 28 } else { 44 }));
             }
         }
         regs.set_u64(options.sp, entry_sp);
@@ -461,6 +465,6 @@ fn private_bytes(
 /// The register state a run of [`FrameChecker`] uses for `seed` (for reproducing a failure).
 pub fn run_state(isa: &IsaDesc, sp: RegId, seed: u64) -> RegState {
     let mut regs = edge_biased_state(isa, seed);
-    regs.set_u64(sp, STACK_BASE + (seed % 4096) * 16);
+    regs.set_u64(sp, stack_origin(isa, seed));
     regs
 }

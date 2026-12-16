@@ -53,6 +53,7 @@ pub struct Symbol<'a> {
 /// The image, as the data index sees it.
 #[derive(Clone, Debug, Default)]
 pub struct View<'a> {
+    x86: bool,
     regions: Vec<Region<'a>>,
     sections: Vec<Section<'a>>,
     slots: Cow<'a, [PointerSlot]>,
@@ -102,6 +103,7 @@ impl<'a> View<'a> {
             .map(|s| Symbol { va: s.va, size: s.size, name: s.name, object: s.kind == SymbolKind::Object })
             .collect();
         let mut view = View {
+            x86: image.bitness() == 32,
             regions,
             sections,
             slots: Cow::Borrowed(image.pointer_slots()),
@@ -115,6 +117,9 @@ impl<'a> View<'a> {
     }
 
     /// An empty view, to be filled by the `with_*` methods (tests, synthetic images).
+    pub fn bitness(&self) -> u32 {
+        if self.x86 { 32 } else { 64 }
+    }
     pub fn new(image_base: u64) -> View<'a> {
         View { image_base, ..View::default() }
     }
@@ -287,7 +292,11 @@ impl<'a> View<'a> {
         if let Some(slot) = self.slots_in(va, va.saturating_add(1)).first() {
             return Some(Word::Slot(slot.target));
         }
-        self.read_u64(va).map(Word::Raw)
+        if self.x86 {
+            self.read_u32(va).map(|v| Word::Raw(u64::from(v)))
+        } else {
+            self.read_u64(va).map(Word::Raw)
+        }
     }
 
     /// The bytes from `va` to the end of the file-backed part of its mapping.

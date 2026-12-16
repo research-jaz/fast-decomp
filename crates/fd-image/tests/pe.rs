@@ -625,8 +625,8 @@ fn unsupported_and_malformed_files_are_named() {
         Err(LoadError::Unsupported { found }) => found,
         other => panic!("expected Unsupported, got {other:?}"),
     };
-    let pe32 = Pe { machine: 0x14c, optional_magic: 0x10b, sections: vec![text()], ..Pe::default() };
-    assert_eq!(unsupported(pe32.build()), "PE32 (32-bit) image for x86");
+    let pe32 = Pe { machine: 0x1c4, optional_magic: 0x10b, sections: vec![text()], ..Pe::default() };
+    assert_eq!(unsupported(pe32.build()), "PE32 (32-bit) image for ARM");
     let arm = Pe { machine: 0xaa64, sections: vec![text()], ..Pe::default() };
     assert_eq!(unsupported(arm.build()), "PE32+ image for ARM64");
     let mut dos = vec![0u8; 0x80];

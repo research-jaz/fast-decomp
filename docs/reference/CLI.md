@@ -94,6 +94,39 @@ jump tables  48 (0 with a heuristic bound); unresolved indirect jumps 0
 Mach-O arm64 images are described; their functions are not discovered (AArch64 is not
 decompiled).
 
+## blocks
+
+```sh
+fast-decomp blocks app.exe --rva > blocks.rva
+fast-decomp blocks app.exe --va > blocks.va
+fast-decomp blocks app.exe --file-offset > blocks.raw
+```
+
+The command runs native discovery and stops before IR lifting and decompilation.
+It collects block starts across all discovered functions, converts them to the selected
+address space, sorts numerically and removes duplicates. Standard output contains one
+hexadecimal value per line. Diagnostics go to standard error. Choose one address mode.
+
+- `--rva` (default) subtracts the preferred image base.
+- `--va` uses the preferred virtual address before runtime relocation.
+- `--file-offset` uses the byte position in the input file.
+
+An unmappable address fails the command before any addresses are written.
+Discovery accepts `--jobs N`, `--pdb PATH` and `--no-debug`. Static discovery can miss
+unreachable code, unresolved indirect targets and code unpacked at runtime.
+
+## PE32 x86
+
+The Rust engine selects 32-bit decoding and four-byte pointers automatically for
+PE32 images with machine type I386. The same image can be used with `info`, `functions`,
+`blocks`, `disasm`, `ir`, `decompile`, `export` and `selfcheck`.
+
+Stack arguments, ECX and EDX arguments and callee stack cleanup are inferred from the
+available code. Indirect calls, variadic functions and mixed calling conventions can
+produce incomplete prototypes. Coverage of x87, C++ class metadata and exception
+handling is limited. Win64 library signatures are disabled for PE32. The internal
+self-check compares IR stages and cannot validate the decoder against a physical CPU.
+
 ## functions
 
 `functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json]`: every function by

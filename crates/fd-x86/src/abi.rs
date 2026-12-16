@@ -36,6 +36,26 @@ pub static SYSV: AbiDesc = AbiDesc {
     entry_values: &[(DF, 0)],
 };
 
+/// Windows i386. Stack arguments use four-byte slots. ECX and EDX are candidates
+/// for thiscall/fastcall when the function actually consumes their entry values.
+pub static WIN32: AbiDesc = AbiDesc {
+    name: "win32",
+    int_args: &[RCX, RDX],
+    vec_args: &[],
+    args_share_positions: false,
+    int_results: &[RAX],
+    vec_results: &[],
+    callee_saved: RegSet::from_regs(&[RBX, RBP, RSI, RDI]),
+    sp: RSP,
+    shadow_space: 0,
+    red_zone: 0,
+    call_clobbers: RegSet::from_regs(&[RAX, RCX, RDX]).union(XMM_ALL).union(COMMON_CLOBBERS),
+    stack_align: 4,
+    return_address_bytes: 4,
+    link: None,
+    entry_values: &[(DF, 0)],
+};
+
 /// Windows x64.
 pub static WIN64: AbiDesc = AbiDesc {
     name: "win64",

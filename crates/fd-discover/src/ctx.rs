@@ -205,13 +205,20 @@ impl<'a> Ctx<'a> {
         self.image.guard_slots().contains(&Some(slot))
     }
 
+    fn raw_pointer(&self, slot: u64) -> Option<u64> {
+        if self.image.bitness() == 32 {
+            self.image.read_u32(slot).map(u64::from)
+        } else {
+            self.image.read_u64(slot)
+        }
+    }
     /// What a call or jump through `slot` reaches: the constant pointer stored there
     /// ([`Ctx::constant_pointer`]); for a Control Flow Guard slot, the function the file holds
     /// there whether or not the slot is writable (the loader puts in a function of the same
     /// effect: the dispatch jumps to `rax`, the check returns).
     pub fn slot_target(&self, slot: u64) -> Option<u64> {
         if self.is_guard_slot(slot) {
-            return self.image.pointer_slot(slot).or_else(|| self.image.read_u64(slot));
+            return self.image.pointer_slot(slot).or_else(|| self.raw_pointer(slot));
         }
         self.constant_pointer(slot)
     }
@@ -222,7 +229,7 @@ impl<'a> Ctx<'a> {
         if self.image.mapping_at(slot)?.perm.writable() {
             return None;
         }
-        if self.absolute { self.image.read_u64(slot) } else { self.image.pointer_slot(slot) }
+        if self.absolute { self.raw_pointer(slot) } else { self.image.pointer_slot(slot) }
     }
 }
 

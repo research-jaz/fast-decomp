@@ -63,7 +63,7 @@ impl AnalysisFacts {
             for function in program.functions() {
                 let entry = function.entry();
                 let Some(bytes) = image.bytes_from(entry.0) else { continue };
-                let mut decoder = Decoder::with_ip(64, bytes, entry.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(image.bitness(), bytes, entry.0, DecoderOptions::NONE);
                 let first = decoder.decode();
                 if first.code() == Code::Cmp_r64_rm64
                     && first.op0_register() == Register::RCX

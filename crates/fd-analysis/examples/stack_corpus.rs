@@ -1,4 +1,4 @@
-//! Runs discovery, lifting, `optimize` and `analyze` on every function of the given x86-64
+//! Runs discovery, lifting, `optimize` and `analyze` on every function of the given x86 or x86-64
 //! binaries and reports what the stack analysis did, its validity checks and its throughput.
 //!
 //! ```sh
@@ -112,6 +112,8 @@ fn run_file(
         Abi::Win64 => fd_libdata::Abi::Win64,
         Abi::SysV => fd_libdata::Abi::SysV,
         Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        // Only Windows noreturn names are used here.
+        fd_image::Abi::Win32 => fd_libdata::Abi::Win64,
     });
     let noreturn_import = |name: &str, library: Option<&str>| lib.is_noreturn(name, library);
     let noreturn_symbol = |name: &str| lib.is_noreturn_symbol(name);
@@ -121,7 +123,11 @@ fn run_file(
         ..Options::default()
     };
     let program = discover(&image, &options).map_err(|e| format!("{e:?}"))?;
-    let abi = if image.abi() == Abi::Win64 { &fd_x86::WIN64 } else { &fd_x86::SYSV };
+    let (abi, isa) = match image.abi() {
+        Abi::Win32 => (&fd_x86::WIN32, &fd_x86::regs::ISA32),
+        Abi::Win64 => (&fd_x86::WIN64, &fd_x86::ISA),
+        _ => (&fd_x86::SYSV, &fd_x86::ISA),
+    };
 
     // Stack protector facts from names: what the pipeline will supply.
     const CHECKS: [&str; 4] =
@@ -164,8 +170,8 @@ fn run_file(
     let code = |va: Va, len: usize| image.bytes_from(va.0).and_then(|bytes| bytes.get(..len));
     let mut builder = FuncGraphBuilder::new();
     let mut graph = FuncGraph::new();
-    let mut lifted = Function::new(&fd_x86::ISA);
-    let mut optimized = Function::new(&fd_x86::ISA);
+    let mut lifted = Function::new(isa);
+    let mut optimized = Function::new(isa);
     let mut lift_scratch = fd_x86::LiftScratch::new();
     let mut opt = OptScratch::new();
     let mut scratch = AnalysisScratch::new();

@@ -308,3 +308,96 @@ fn classes_class_and_their_names() {
     let xrefs = ok(&["xrefs", s(&stripped), "--class", "Rect"]);
     assert!(xrefs.lines().any(|l| l.starts_with("from\t") && l.contains("Rect__ctor")), "{xrefs}");
 }
+
+/// Minimal PE32 image. No external assembler, compiler or Windows host required.
+fn i386_fixture(name: &str, code: &[u8]) -> PathBuf {
+    let dir = scratch(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("fixture.exe");
+    let mut pe = vec![0u8; 0x400];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    for (at, v) in [(0x84, 0x14cu16), (0x86, 1), (0x94, 224), (0x96, 0x102), (0x98, 0x10b)] {
+        pe[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let section = 0x98 + 224;
+    pe[section..section + 5].copy_from_slice(b".text");
+    for (at, v) in [
+        (0x3c, 0x80u32),
+        (0x98 + 16, 0x1000),
+        (0x98 + 28, 0x400000),
+        (0x98 + 32, 0x1000),
+        (0x98 + 36, 0x200),
+        (0x98 + 56, 0x2000),
+        (0x98 + 60, 0x200),
+        (0x98 + 92, 16),
+        (section + 8, code.len() as u32),
+        (section + 12, 0x1000),
+        (section + 16, 0x200),
+        (section + 20, 0x200),
+        (section + 36, 0x60000020),
+    ] {
+        pe[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    pe[0x200..0x200 + code.len()].copy_from_slice(code);
+    std::fs::write(&file, pe).unwrap();
+    file
+}
+
+#[test]
+fn pe32_blocks_and_decoder() {
+    // PUSHAD and POPAD are invalid in long mode. INC and DEC would be REX prefixes.
+    let f = i386_fixture("pe32-branch", &[0x60, 0x61, 0x85, 0xc0, 0x74, 2, 0x40, 0xc3, 0x48, 0xc3]);
+    assert!(ok(&["info", s(&f)]).contains("Pe, X86, ABI Win32"));
+    assert_eq!(ok(&["blocks", s(&f)]), "0x1000\n0x1006\n0x1008\n");
+    assert_eq!(ok(&["blocks", s(&f), "--rva", "--jobs", "1"]), ok(&["blocks", s(&f), "--jobs", "2"]));
+    assert_eq!(ok(&["blocks", s(&f), "--va"]), "0x401000\n0x401006\n0x401008\n");
+    assert_eq!(ok(&["blocks", s(&f), "--file-offset"]), "0x200\n0x206\n0x208\n");
+    assert_eq!(fast_decomp(&["blocks", s(&f), "--va", "--rva"]).status.code(), Some(2));
+    let text = ok(&["disasm", s(&f), "--address", "0x401000"]);
+    assert!(text.contains("inc") && text.contains("dec") && text.contains("eax"), "{text}");
+    let ir = ok(&["ir", s(&f), "--address", "0x401000", "--stage", "lifted"]);
+    assert!(ir.contains("isa=x86 ") && ir.contains("getreg esp") && !ir.contains("getreg rsp"), "{ir}");
+}
+
+#[test]
+fn pe32_cdecl_and_stdcall() {
+    for (name, cleanup, ret) in
+        [("cdecl", &[0x83u8, 0xc4, 8][..], &[0xc3u8][..]), ("stdcall", &[][..], &[0xc2, 8, 0][..])]
+    {
+        // push 4; push 3; call add; [add esp,8]; ret
+        let mut code = vec![0x6a, 4, 0x6a, 3, 0xe8, 1 + cleanup.len() as u8, 0, 0, 0];
+        code.extend_from_slice(cleanup);
+        code.push(0xc3);
+        let target = format!("{:#x}", 0x401000 + code.len());
+        // push ebp; mov ebp,esp; mov eax,[ebp+8]; add eax,[ebp+12]; leave; ret [8]
+        code.extend_from_slice(&[0x55, 0x89, 0xe5, 0x8b, 0x45, 8, 3, 0x45, 12, 0xc9]);
+        code.extend_from_slice(ret);
+        let f = i386_fixture(name, &code);
+        assert!(ok(&["functions", s(&f), "--json"]).contains(&target));
+        let caller = ok(&["decompile", s(&f), "--address", "0x401000", "--verify"]);
+        assert!(
+            caller.contains("(3, 4)") && !caller.contains("__noarg") && !caller.contains("unproven-stack"),
+            "{caller}"
+        );
+        let callee = ok(&["decompile", s(&f), "--address", &target]);
+        assert!(callee.contains("stack+0x4") && callee.contains("stack+0x8"), "{callee}");
+        let file = f.with_extension("c");
+        ok(&["export", s(&f), "--out", s(&file), "--single-file", "--verify"]);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("(3, 4)"));
+        ok(&["selfcheck", s(&f)]);
+    }
+}
+
+#[test]
+fn pe32_register_arguments() {
+    // mov ecx,3; mov edx,4; call product; ret; mov eax,ecx; imul eax,edx; ret
+    let f = i386_fixture(
+        "pe32-registers",
+        &[0xb9, 3, 0, 0, 0, 0xba, 4, 0, 0, 0, 0xe8, 1, 0, 0, 0, 0xc3, 0x89, 0xc8, 0x0f, 0xaf, 0xc2, 0xc3],
+    );
+    let caller = ok(&["decompile", s(&f), "--address", "0x401000"]);
+    assert!(caller.contains("(3, 4)"), "{caller}");
+    let callee = ok(&["decompile", s(&f), "--address", "0x401010", "--json"]);
+    assert!(callee.contains("\"ecx\"") && callee.contains("\"edx\""), "{callee}");
+}

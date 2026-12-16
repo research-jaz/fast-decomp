@@ -45,6 +45,7 @@ impl State {
             // Frame register = stack pointer + n: it lies n bytes higher, at a smaller depth.
             StackOp::SetFrame(n) => self.fp = shrink(self.sp, n),
             StackOp::FromFrame(n) => self.sp = shrink(self.fp, n),
+            StackOp::Leave32 => (self.sp, self.fp) = (shrink(self.fp, 4), UNKNOWN),
             StackOp::Leave => (self.sp, self.fp) = (shrink(self.fp, 8), UNKNOWN),
             StackOp::Enter(n) => {
                 let pushed = grow(self.sp, 8);

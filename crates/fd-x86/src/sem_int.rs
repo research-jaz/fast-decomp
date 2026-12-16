@@ -72,10 +72,33 @@ impl Lifter<'_, '_> {
             M::Or => self.logic(Op::Or, true),
             M::Xor => self.logic(Op::Xor, true),
             M::Test => self.logic(Op::And, false),
+            M::Pushad if self.ptr_ty() == Ty::I32 => {
+                let original = self.get(RSP);
+                for reg in [RAX, RCX, RDX, RBX, RSP, RBP, regs::RSI, regs::RDI] {
+                    let value = if reg == RSP { original } else { self.get(reg) };
+                    self.push_value(value);
+                }
+                Ok(())
+            }
+            M::Popad if self.ptr_ty() == Ty::I32 => {
+                let mut sp = self.get(RSP);
+                let step = self.c(Ty::I32, 4);
+                for reg in [regs::RDI, regs::RSI, RBP, RSP, RBX, RDX, RCX, RAX] {
+                    if reg != RSP {
+                        let value = self.b.load(Ty::I32, sp);
+                        self.set(reg, value);
+                    }
+                    sp = self.b.add(sp, step);
+                }
+                self.set(RSP, sp);
+                Ok(())
+            }
             M::Push => self.push(),
             M::Pop => self.pop(),
-            M::Leave if ins.code() == Code::Leaveq => self.leave(),
-            M::Enter if ins.code() == Code::Enterq_imm16_imm8 => self.enter(),
+            M::Leave if matches!(ins.code(), Code::Leaveq | Code::Leaved) => self.leave(),
+            M::Enter if matches!(ins.code(), Code::Enterq_imm16_imm8 | Code::Enterd_imm16_imm8) => {
+                self.enter()
+            }
             M::Xchg => {
                 let (a, b) = (self.read(0)?, self.read(1)?);
                 self.write(0, b)?;
@@ -590,7 +613,7 @@ impl Lifter<'_, '_> {
     pub(crate) fn push_value(&mut self, value: Inst) {
         let bytes = u64::from(self.b.ty(value).bits() / 8);
         let sp = self.get(RSP);
-        let size = self.c(Ty::I64, bytes);
+        let size = self.c(self.ptr_ty(), bytes);
         let sp = self.b.sub(sp, size);
         self.b.store(sp, value);
         self.set(RSP, sp);
@@ -599,7 +622,7 @@ impl Lifter<'_, '_> {
     fn push(&mut self) -> R {
         // The operand is read before RSP changes (`push rsp` stores the old value).
         let value = self.read(0)?;
-        if !matches!(self.b.ty(value).bits(), 16 | 64) {
+        if !matches!(self.b.ty(value).bits(), 16 | 32 | 64) {
             return Err(Bail);
         }
         self.push_value(value);
@@ -608,12 +631,12 @@ impl Lifter<'_, '_> {
 
     fn pop(&mut self) -> R {
         let bits = self.op_bits(0)?;
-        if !matches!(bits, 16 | 64) {
+        if !matches!(bits, 16 | 32 | 64) {
             return Err(Bail);
         }
         let sp = self.get(RSP);
         let value = self.b.load(Ty::bits_of(bits), sp);
-        let size = self.c(Ty::I64, u64::from(bits / 8));
+        let size = self.c(self.ptr_ty(), u64::from(bits / 8));
         let sp = self.b.add(sp, size);
         self.set(RSP, sp);
         // A memory destination is addressed with the incremented RSP; `pop rsp` keeps the value.
@@ -622,9 +645,11 @@ impl Lifter<'_, '_> {
 
     fn leave(&mut self) -> R {
         let bp = self.get(RBP);
-        let saved = self.b.load(Ty::I64, bp);
-        let eight = self.c(Ty::I64, 8);
-        let sp = self.b.add(bp, eight);
+        let width = self.abi.return_address_bytes;
+        let saved = self.b.load(Ty::bits_of(width * 8), bp);
+        let saved = self.zx(self.ptr_ty(), saved);
+        let word = self.c(self.ptr_ty(), u64::from(width));
+        let sp = self.b.add(bp, word);
         self.set(RSP, sp);
         self.set(RBP, saved);
         Ok(())
@@ -637,17 +662,17 @@ impl Lifter<'_, '_> {
         let frame = self.get(RSP);
         if level > 0 {
             // Copy the enclosing frame pointers, then push the new one.
-            let eight = self.c(Ty::I64, 8);
+            let word = self.c(self.ptr_ty(), u64::from(self.abi.return_address_bytes));
             for _ in 1..level {
-                bp = self.b.sub(bp, eight);
-                let link = self.b.load(Ty::I64, bp);
+                bp = self.b.sub(bp, word);
+                let link = self.b.load(self.ptr_ty(), bp);
                 self.push_value(link);
             }
             self.push_value(frame);
         }
         self.set(RBP, frame);
         let sp = self.get(RSP);
-        let size = self.c(Ty::I64, u64::from(self.ins.immediate16()));
+        let size = self.c(self.ptr_ty(), u64::from(self.ins.immediate16()));
         let sp = self.b.sub(sp, size);
         self.set(RSP, sp);
         Ok(())
@@ -696,7 +721,7 @@ impl Lifter<'_, '_> {
         let old_root = self.get(RAX);
         let loaded = match bits {
             64 => dest,
-            32 => self.b.zext(Ty::I64, dest),
+            32 => self.zx(self.ptr_ty(), dest),
             _ => self.b.insert(old_root, dest, 0),
         };
         let new_root = self.b.select(equal, old_root, loaded);
@@ -727,7 +752,7 @@ impl Lifter<'_, '_> {
         for (root, offset) in [(RAX, 0), (RDX, half)] {
             let old = self.get(root);
             let part = self.b.extract(half_ty, m, offset);
-            let part = self.zx(Ty::I64, part);
+            let part = self.zx(self.ptr_ty(), part);
             let new = self.b.select(equal, old, part);
             self.set(root, new);
         }
@@ -1267,7 +1292,7 @@ impl Lifter<'_, '_> {
         let old = self.get(loc.root);
         let new = match bits {
             64 => index,
-            32 => self.b.zext(Ty::I64, index),
+            32 => self.zx(self.ptr_ty(), index),
             _ => self.b.insert(old, index, 0),
         };
         let v = self.b.select(zero, old, new);

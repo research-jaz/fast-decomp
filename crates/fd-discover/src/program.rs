@@ -568,6 +568,14 @@ impl<'p> Function<'p> {
         self.blocks().iter().map(|b| u64::from(b.end() - b.start)).sum()
     }
 
+    /// Return blocks only, for recovering i386 callee stack cleanup.
+    pub fn return_ranges(&self) -> impl Iterator<Item = (Va, Va)> + '_ {
+        self.blocks()
+            .iter()
+            .filter(|b| b.kind() == Kind::Return)
+            .map(|b| (self.program.va(b.start), self.program.va(b.end())))
+    }
+
     /// The address ranges of the blocks, by address. Adjacent blocks are not merged.
     pub fn block_ranges(&self) -> impl ExactSizeIterator<Item = (Va, Va)> + 'p {
         let program = self.program;

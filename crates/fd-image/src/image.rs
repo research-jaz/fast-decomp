@@ -74,6 +74,9 @@ impl Image {
         self.t.format
     }
 
+    pub fn bitness(&self) -> u32 {
+        if self.arch() == Arch::X86 { 32 } else { 64 }
+    }
     pub fn arch(&self) -> Arch {
         self.t.arch
     }
@@ -160,7 +163,7 @@ impl Image {
     /// A [pointer slot](Image::pointer_slots) yields its resolved target (the relocation addend of
     /// an ELF, the decoded target of a Mach-O chained fixup). An import slot and an ifunc slot
     /// yield `None`: their value exists only at run time, see [`Image::import_by_slot`] and
-    /// [`Image::ifunc_slots`]. Any other mapped address yields its raw 8 bytes.
+    /// [`Image::ifunc_slots`]. Any other mapped address yields its raw native word.
     pub fn read_pointer(&self, va: u64) -> Option<u64> {
         // The import test comes first: a lazily bound slot is also rebased (it starts out
         // pointing at the binding helper), but what it holds when code reads it is the import.
@@ -170,7 +173,9 @@ impl Image {
         if self.t.ifunc_slots.binary_search_by_key(&va, |p| p.slot).is_ok() {
             return None;
         }
-        self.t.pointer_slot(va).or_else(|| self.read_u64(va))
+        self.t.pointer_slot(va).or_else(|| {
+            if self.bitness() == 32 { self.read_u32(va).map(u64::from) } else { self.read_u64(va) }
+        })
     }
 
     /// The file-backed parts of the executable mappings, in address order.

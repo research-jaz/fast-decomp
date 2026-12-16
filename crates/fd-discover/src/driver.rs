@@ -446,26 +446,25 @@ impl<'a, I: Isa> Driver<'a, I> {
     }
 
     /// Collects the executable addresses stored in data: the targets of relocated pointers, or,
-    /// in an image without relocations, every aligned 8-byte word of non-executable file-backed
+    /// in an image without relocations, every aligned native word of non-executable file-backed
     /// memory whose value is an executable address.
     fn find_pointer_targets(&mut self) {
         let ctx = &self.ctx;
         let image = ctx.image;
+        let width = u64::from(image.bitness() / 8);
         let mut targets: Vec<u32> = if ctx.absolute {
             image
                 .mappings()
                 .par_iter()
-                .filter(|m| !m.perm.executable() && m.file_size >= 8)
+                .filter(|m| !m.perm.executable() && m.file_size >= width)
                 .flat_map_iter(|m| {
                     let bytes = image.bytes_from(m.va).unwrap_or(&[]);
-                    let skew = (m.va.wrapping_neg() & 7) as usize;
-                    bytes
-                        .get(skew..)
-                        .unwrap_or(&[])
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .filter_map(|word| ctx.space.code_rva(u64::from_le_bytes(*word)))
+                    let skew = (m.va.wrapping_neg() & (width - 1)) as usize;
+                    bytes.get(skew..).unwrap_or(&[]).chunks_exact(width as usize).filter_map(|word| {
+                        let mut buf = [0; 8];
+                        buf[..word.len()].copy_from_slice(word);
+                        ctx.space.code_rva(u64::from_le_bytes(buf))
+                    })
                 })
                 .collect()
         } else {

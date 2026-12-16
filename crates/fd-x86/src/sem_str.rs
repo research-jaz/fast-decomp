@@ -115,18 +115,18 @@ impl Lifter<'_, '_> {
     /// `rsi`, `rdi` or `rcx`, or its low half under a 32-bit address size.
     fn string_reg(&mut self, reg: fd_ir::RegId, narrow: bool) -> Inst {
         let value = self.get(reg);
-        if narrow { self.b.trunc(Ty::I32, value) } else { value }
+        if narrow { self.zx(Ty::I32, value) } else { value }
     }
 
     fn set_string_reg(&mut self, reg: fd_ir::RegId, narrow: bool, value: Inst) {
-        let value = if narrow { self.b.zext(Ty::I64, value) } else { value };
+        let value = if narrow { self.zx(self.ptr_ty(), value) } else { value };
         self.set(reg, value);
     }
 
     /// The address held by a string pointer register.
     fn string_addr(&mut self, reg: fd_ir::RegId, narrow: bool) -> Inst {
         let value = self.string_reg(reg, narrow);
-        if narrow { self.b.zext(Ty::I64, value) } else { value }
+        if narrow { self.zx(self.ptr_ty(), value) } else { value }
     }
 
     /// Advances a pointer register by one element in the direction DF gives.

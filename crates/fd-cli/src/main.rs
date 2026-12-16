@@ -52,7 +52,7 @@ const COMMANDS: &[Command] = &[
         name: "info",
         usage: "info FILE",
         about: "Format, architecture, sections, imports, function hints, debug pointers; and the\n\
-                discovery counters when the image is x86-64.",
+                discovery counters for x86 and x86-64.",
         flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, NO_CLASS_METADATA],
         run: cmd_info,
     },
@@ -82,6 +82,13 @@ const COMMANDS: &[Command] = &[
             FORCE,
         ],
         run: cmd_functions,
+    },
+    Command {
+        name: "blocks",
+        usage: "blocks FILE [--rva | --va | --file-offset] [--jobs N] [--pdb PATH] [--no-debug]",
+        about: "All discovered block starts in numeric order, one hex value per line. Default: RVA.",
+        flags: &[("--rva", false), ("--va", false), ("--file-offset", false), JOBS, PDB, NO_DEBUG],
+        run: cmd_blocks,
     },
     Command {
         name: "disasm",
@@ -620,7 +627,7 @@ mod serve;
 
 fn general_help() -> String {
     let mut s = String::from(
-        "fast-decomp: a fast static decompiler for x86-64 PE and ELF images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
+        "fast-decomp: a fast static decompiler for PE32 x86, PE32+ x86-64 and ELF64 x86-64 images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
     );
     for c in COMMANDS {
         s.push_str(&format!("  {}\n", c.usage.replace('\n', "\n      ")));
@@ -835,12 +842,50 @@ fn select(session: &Session, args: &Args) -> Result<FuncId, Failure> {
     }
 }
 
+fn cmd_blocks(args: &Args) -> Result<ExitCode, Failure> {
+    use std::fmt::Write as _;
+    let modes = (args.has("--va"), args.has("--file-offset"), args.has("--rva"));
+    if !matches!(modes, (true, false, false) | (false, true, false) | (false, false, _)) {
+        return Err(usage_error("blocks: choose one address mode"));
+    }
+    let (image, program, messages) = fd_pipeline::discover_only(&args.file, &args.options()?)
+        .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
+    for msg in messages {
+        eprintln!("fast-decomp: {}: {msg}", args.file);
+    }
+    let mut values = Vec::new();
+    for f in program.functions() {
+        for (Va(va), _) in f.block_ranges() {
+            let n = if modes.0 {
+                Some(va)
+            } else if modes.1 {
+                image.va_to_file_offset(va).filter(|&i| i < image.data().len() as u64)
+            } else {
+                va.checked_sub(image.image_base())
+            };
+            values.push(n.ok_or_else(|| usage_error(format!("cannot map block {va:#x}")))?);
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    let mut buf = String::new();
+    for n in values {
+        writeln!(buf, "{n:#x}").expect("String");
+        if buf.len() >= 65536 {
+            out(&buf)?;
+            buf.clear();
+        }
+    }
+    out(&buf)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
     let image =
         fd_pipeline::load_image(&args.file).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     let mut text = String::new();
     fd_pipeline::image_info(&image, &mut text);
-    if image.arch() == fd_pipeline::Arch::X86_64 {
+    if matches!(image.arch(), fd_pipeline::Arch::X86 | fd_pipeline::Arch::X86_64) {
         let dir = Path::new(&args.file).parent();
         let session = Session::open_image(image, &args.options()?, Default::default(), dir)
             .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
@@ -882,7 +927,7 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
             None => text.push_str("debug names  none\n"),
         }
     } else {
-        text.push_str("\nfunctions    not discovered: only x86-64 images are decompiled so far\n");
+        text.push_str("\nfunctions    not discovered: only x86 and x86-64 images are decompiled so far\n");
     }
     out(&text)?;
     Ok(ExitCode::SUCCESS)

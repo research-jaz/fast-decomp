@@ -1,11 +1,13 @@
 # fast-decomp
 
-fast-decomp is a static decompiler for x86-64 programs, written in Rust. It turns every function
+fast-decomp is a static decompiler for PE32 x86 and x86-64 programs, written in Rust. It turns every function
 of a PE or ELF executable into C-like pseudocode, fast enough for whole games (the 137,813
 functions of the Godot editor in 23 seconds on 6 cores), so that an AI agent or a person can
 read, search and annotate the program.
 
-**Status:** experimental. Input: x86-64 code from MSVC, gcc, clang and mingw.
+**Status:** experimental. The native Rust engine also handles 32-bit Windows x86 images.
+See [PE32 support and limitations](docs/reference/CLI.md#pe32-x86) and
+[exporting block addresses](docs/reference/CLI.md#blocks).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-speed-dark.svg">

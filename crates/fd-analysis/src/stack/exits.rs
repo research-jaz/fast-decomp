@@ -226,6 +226,7 @@ pub(crate) fn call_facts(
     out: &mut FrameInfo,
     scratch: &mut ExitScratch,
 ) {
+    let slot = abi.stack_slot_bytes();
     let shadow = i64::from(abi.shadow_space);
     let rab = i64::from(abi.return_address_bytes);
     // The entry offsets some store writes exactly: the only positions worth a walk.
@@ -254,7 +255,7 @@ pub(crate) fn call_facts(
         let call = site.inst;
         let sp = if tail { Some(rab) } else { site.sp.exact() };
         // (No slot is live after a tail call: the area is bounded by the argument positions.)
-        let area_end = if tail { rab + shadow + 8 * 32 } else { live.area_end(call).unwrap_or(0) };
+        let area_end = if tail { rab + shadow + slot * 32 } else { live.area_end(call).unwrap_or(0) };
         let first = out.stack_args.len() as u32;
         // A call whose stack pointer is no frame offset (after a dynamic allocation): its
         // positions are offsets from that stack pointer's value, written by stores addressed
@@ -273,7 +274,7 @@ pub(crate) fn call_facts(
         if let Some(start) = start {
             let mut wanted = 0u32;
             for k in 0..MAX_POSITIONS {
-                let lo = start + 8 * k as i64;
+                let lo = start + slot * k as i64;
                 if relative.is_some() {
                     wanted |= 1 << k;
                     continue;
@@ -286,13 +287,13 @@ pub(crate) fn call_facts(
                 }
             }
             written = if relative.is_some() { 0 } else { wanted };
-            reaching_stores(func, cfg, &locate, call, start, wanted, scratch);
+            reaching_stores(func, cfg, &locate, call, start, wanted, scratch, slot);
             // Every position written: one the function left alone still holds its own incoming
             // argument (a tail call), or one the callee does not read (a call), so a gap does
             // not end the list.
             for (k, &reach) in scratch.reach.iter().enumerate() {
                 if let Reach::Store(store) = reach {
-                    let lo = start + 8 * k as i64;
+                    let lo = start + slot * k as i64;
                     let size = func.ty(func.args(store)[1]).bits() / 8;
                     let only_argument = relative.is_none() && only_argument(scan, lo);
                     let value = func.args(store)[1];
@@ -419,6 +420,7 @@ fn reaching_stores(
     start: i64,
     wanted: u32,
     scratch: &mut ExitScratch,
+    slot: i64,
 ) {
     scratch.reach = [Reach::Nothing; MAX_POSITIONS];
     if wanted == 0 {
@@ -479,12 +481,12 @@ fn reaching_stores(
                         if pending & (1 << k) == 0 {
                             continue;
                         }
-                        let lo = start + 8 * k as i64;
-                        if shi <= lo || slo >= lo + 8 {
+                        let lo = start + slot * k as i64;
+                        if shi <= lo || slo >= lo + slot {
                             continue;
                         }
                         pending &= !(1 << k);
-                        if exact && slo == lo && shi - slo <= 8 {
+                        if exact && slo == lo && shi - slo <= slot {
                             set(&mut scratch.reach, k, Reach::Store(inst));
                         } else {
                             set(&mut scratch.reach, k, Reach::Partial);

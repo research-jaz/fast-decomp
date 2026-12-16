@@ -332,7 +332,7 @@ impl<'a> Walker<'a> {
     ) -> Option<Instruction> {
         let bytes = self.view.bytes_from(start);
         let len = bytes.len().min(end.saturating_sub(start) as usize);
-        let mut decoder = Decoder::with_ip(64, &bytes[..len], start, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(self.view.bitness(), &bytes[..len], start, DecoderOptions::NONE);
         let mut ins = Instruction::default();
         let mut last = None;
         while decoder.can_decode() {

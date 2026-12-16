@@ -240,6 +240,10 @@ pub struct AbiDesc {
 }
 
 impl AbiDesc {
+    /// Size of a stack argument slot in the x86 calling conventions.
+    pub const fn stack_slot_bytes(&self) -> i64 {
+        if self.return_address_bytes == 4 { 4 } else { 8 }
+    }
     /// The result registers, integer and vector: what a call to an unknown callee writes.
     pub const fn call_results(&self) -> RegSet {
         RegSet::from_regs(self.int_results).union(RegSet::from_regs(self.vec_results))
