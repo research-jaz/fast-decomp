@@ -143,6 +143,28 @@ impl<'a> Ctx<'a> {
                 (end > start).then_some((start, end))
             })
             .collect();
+        // Contiguous ptr_size-spaced base relocations inside executable sections (e.g. 32-bit
+        // switch jump tables embedded in .text) cannot be instructions (minimum instruction
+        // spacing between relocations is ptr_size + 1 opcode byte).
+        let ptr_size = u64::from(image.bitness() / 8);
+        let slots = image.pointer_slots();
+        let mut i = 0;
+        while i < slots.len() {
+            let mut j = i + 1;
+            while j < slots.len() && slots[j].slot == slots[j - 1].slot.wrapping_add(ptr_size) {
+                j += 1;
+            }
+            if j - i >= 2 {
+                let run_start = slots[i].slot;
+                let run_end = slots[j - 1].slot.wrapping_add(ptr_size);
+                if let (Some(start), Some(end)) = (space.code_rva(run_start), space.rva(run_end)) {
+                    if end > start {
+                        data.push((start, end));
+                    }
+                }
+            }
+            i = j;
+        }
         normalize_ranges(&mut data);
         Ctx {
             entries: Bits::new(&space),
